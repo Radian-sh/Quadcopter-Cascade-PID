@@ -29,6 +29,11 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
     companion object {
         // 400 milliseconds refresh period for display windows
         private const val UI_UPDATE_INTERVAL_MS = 400L
+
+        // Fixed array index order for USB transmission: [Pitch, Roll, Yaw]
+        const val INDEX_PITCH = 0
+        const val INDEX_ROLL = 1
+        const val INDEX_YAW = 2
     }
 
     val pitchController = CascadeAxisController("PITCH")
@@ -41,9 +46,12 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
     private val rotationSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
     private val gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
-    // [0] = Roll, [1] = Pitch, [2] = Yaw
+    // Sensor arrays: [0] = Roll, [1] = Pitch, [2] = Yaw
     @Volatile private var angles = DoubleArray(3)
     @Volatile private var rates = DoubleArray(3)
+
+    // Final PID output Torque array sent via USB in order: [0] = Pitch, [1] = Roll, [2] = Yaw
+    val finalTorqueArray = DoubleArray(3)
 
     private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var controlLoopJob: Job? = null
@@ -101,13 +109,13 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
                     rateUpdated = true
                 }
 
-                // Send computed Torques over USB OTG at real-time control loop rate
+                // Pack the 3 final Torque outputs into the ordered array [Pitch, Roll, Yaw] and send via USB
                 if (rateUpdated) {
-                    usbController.sendTorques(
-                        pitchTorque = pitchController.ratePID.currentOutput,
-                        rollTorque = rollController.ratePID.currentOutput,
-                        yawTorque = yawController.ratePID.currentOutput
-                    )
+                    finalTorqueArray[INDEX_PITCH] = if (pitchController.enableRate) pitchController.ratePID.currentOutput else 0.0
+                    finalTorqueArray[INDEX_ROLL]  = if (rollController.enableRate)  rollController.ratePID.currentOutput  else 0.0
+                    finalTorqueArray[INDEX_YAW]   = if (yawController.enableRate)   yawController.ratePID.currentOutput   else 0.0
+
+                    usbController.sendTorqueArray(finalTorqueArray)
                 }
 
                 // 3. Update UI Display Windows every 400 milliseconds
@@ -130,6 +138,13 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
         pitchController.stopAngle(); pitchController.stopRate()
         rollController.stopAngle(); rollController.stopRate()
         yawController.stopAngle(); yawController.stopRate()
+
+        // Zero the torque array and transmit one final safe zero-torque command
+        finalTorqueArray[INDEX_PITCH] = 0.0
+        finalTorqueArray[INDEX_ROLL] = 0.0
+        finalTorqueArray[INDEX_YAW] = 0.0
+        usbController.sendTorqueArray(finalTorqueArray)
+
         usbController.unregister()
         sensorManager?.unregisterListener(this)
     }
@@ -166,7 +181,6 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
             angles[1] = Math.toDegrees(orientation[1].toDouble()) // Pitch (X-axis rotation)
             angles[2] = Math.toDegrees(orientation[0].toDouble()) // Yaw (Z-axis rotation)
         } else if (event.sensor.type == Sensor.TYPE_GYROSCOPE) {
-            // FIXED: Swapped values[1] and values[0] so Roll Rate and Pitch Rate match their axes
             rates[0] = Math.toDegrees(event.values[1].toDouble()) // Roll Rate (Y-axis gyro)
             rates[1] = Math.toDegrees(event.values[0].toDouble()) // Pitch Rate (X-axis gyro)
             rates[2] = Math.toDegrees(event.values[2].toDouble()) // Yaw Rate (Z-axis gyro)
