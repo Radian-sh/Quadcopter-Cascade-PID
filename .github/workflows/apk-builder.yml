@@ -30,8 +30,8 @@ jobs:
           mkdir -p app/src/main/java/com/banumusateam/digitalpid
           mkdir -p app/src/main/res/mipmap-xxxhdpi
 
-          # Move Kotlin files
-          for ktfile in CascadeAxisController.kt UsbSerialController.kt QuadcopterFlightController.kt MainActivity.kt; do
+          # Move all Kotlin files (including ButterworthLowPass.kt)
+          for ktfile in *.kt; do
             if [ -f "$ktfile" ]; then
               mv "$ktfile" app/src/main/java/com/banumusateam/digitalpid/
             fi
