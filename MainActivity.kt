@@ -68,6 +68,7 @@ fun UnifiedQuadcopterScreen(fc: QuadcopterFlightController) {
     val telemetry by fc.telemetry.collectAsState()
     val usbStatus by fc.usbController.connectionStatus.collectAsState()
     val isUsbConnected by fc.usbController.isConnected.collectAsState()
+    val isHandshakeConnected by fc.usbController.isHandshakeConnected.collectAsState()
     var baudRateInput by remember { mutableStateOf("115200") }
 
     Column(
@@ -77,10 +78,21 @@ fun UnifiedQuadcopterScreen(fc: QuadcopterFlightController) {
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        // =====================================================================
+        // TOP BAR: USB OTG SERIAL CONNECTION & HARDWARE HANDSHAKE
+        // =====================================================================
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("USB Serial Connection (Arduino / STM32)", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                Text("Status: $usbStatus", color = if (isUsbConnected) Color(0xFF2E7D32) else Color.Gray)
+                Text(
+                    text = "Status: $usbStatus",
+                    color = when {
+                        isHandshakeConnected -> Color(0xFF2E7D32) // Green when handshake OK
+                        isUsbConnected -> Color(0xFFEF6C00)       // Orange while waiting for handshake
+                        else -> Color.Gray
+                    },
+                    fontSize = 13.sp
+                )
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -92,23 +104,53 @@ fun UnifiedQuadcopterScreen(fc: QuadcopterFlightController) {
                         onValueChange = { baudRateInput = it },
                         label = { Text("Baud Rate") },
                         modifier = Modifier.weight(1f),
-                        singleLine = true
+                        singleLine = true,
+                        enabled = !isUsbConnected
                     )
                     Button(
                         onClick = {
-                            if (isUsbConnected) {
-                                fc.usbController.disconnect()
-                            } else {
-                                fc.usbController.connect(baudRateInput.toIntOrNull() ?: 115200)
-                            }
-                        }
+                            fc.usbController.toggleConnection(baudRateInput.toIntOrNull() ?: 115200)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isUsbConnected) Color(0xFFC62828) else MaterialTheme.colorScheme.primary
+                        )
                     ) {
                         Text(if (isUsbConnected) "Disconnect USB" else "Connect USB")
                     }
                 }
+
+                // Read-only Handshake Indicator Checkbox (Checked when handshake succeeds, OFF otherwise)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = isHandshakeConnected,
+                        onCheckedChange = null,
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = Color(0xFF2E7D32),
+                            uncheckedColor = Color.Gray,
+                            checkmarkColor = Color.White
+                        )
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isHandshakeConnected) {
+                            "Hardware Handshake: CONNECTED"
+                        } else {
+                            "Hardware Handshake: NOT CONNECTED"
+                        },
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        color = if (isHandshakeConnected) Color(0xFF2E7D32) else Color.DarkGray
+                    )
+                }
             }
         }
 
+        // =====================================================================
+        // ALL THREE ANGLES IN ONE UNIFIED SECTION VIEW
+        // =====================================================================
         AxisControlSection("SECTION 1: PITCH AXIS CONTROL", fc.pitchController, telemetry.pitch)
         AxisControlSection("SECTION 2: ROLL AXIS CONTROL", fc.rollController, telemetry.roll)
         AxisControlSection("SECTION 3: YAW AXIS CONTROL", fc.yawController, telemetry.yaw)
@@ -126,6 +168,11 @@ fun AxisControlSection(title: String, axis: CascadeAxisController, telemetry: Ax
     var maxSatInner by remember(axis) { mutableStateOf(axis.anglePID.maxOutput.toString()) }
     var enableInner by remember(axis) { mutableStateOf(axis.enableAngle) }
 
+    // Butterworth LPF states (at Inner PID output)
+    var filterCutoffHz by remember(axis) { mutableStateOf(axis.innerFilterCutoffHz.toString()) }
+    var filterOrder by remember(axis) { mutableStateOf(axis.innerFilterOrder.toString()) }
+    var enableFilter by remember(axis) { mutableStateOf(axis.enableInnerFilter) }
+
     var kpOuter by remember(axis) { mutableStateOf(axis.ratePID.kp.toString()) }
     var kiOuter by remember(axis) { mutableStateOf(axis.ratePID.ki.toString()) }
     var kdOuter by remember(axis) { mutableStateOf(axis.ratePID.kd.toString()) }
@@ -133,6 +180,11 @@ fun AxisControlSection(title: String, axis: CascadeAxisController, telemetry: Ax
     var minSatOuter by remember(axis) { mutableStateOf(axis.ratePID.minOutput.toString()) }
     var maxSatOuter by remember(axis) { mutableStateOf(axis.ratePID.maxOutput.toString()) }
     var enableOuter by remember(axis) { mutableStateOf(axis.enableRate) }
+
+    // Calculate live Nyquist limit from currently entered Inner PID Ts (ms)
+    val previewTsMs = (dtInner.toLongOrNull() ?: axis.sampleTimeAngleMs).coerceAtLeast(1L)
+    val previewFsHz = 1000.0 / previewTsMs.toDouble()
+    val previewNyquistHz = previewFsHz / 2.0
 
     OutlinedCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -149,7 +201,7 @@ fun AxisControlSection(title: String, axis: CascadeAxisController, telemetry: Ax
                 TelemetryWindow(
                     label = "ANGULAR SPEED (deg/s)",
                     value = String.format(Locale.US, "%.2f °/s", telemetry.measuredRate),
-                    subLabel = String.format(Locale.US, "Rate Out: %.2f", telemetry.anglePIDOutput),
+                    subLabel = String.format(Locale.US, "LPF Rate Cmd: %.2f", telemetry.anglePIDOutput),
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -164,7 +216,7 @@ fun AxisControlSection(title: String, axis: CascadeAxisController, telemetry: Ax
                     axis.desiredAngle,
                     telemetry.measuredAngle
                 ),
-                valueColor = Color(0xFFFFD54F), // Amber highlight for Error box
+                valueColor = Color(0xFFFFD54F),
                 modifier = Modifier.fillMaxWidth()
             )
 
@@ -197,7 +249,45 @@ fun AxisControlSection(title: String, axis: CascadeAxisController, telemetry: Ax
 
             HorizontalDivider()
 
-            // 5. OUTER PID (ANGULAR RATE -> TORQUE LOOP)
+            // 5. BUTTERWORTH LOW-PASS FILTER (AT INNER PID OUTPUT -> RATE COMMAND)
+            Text("Butterworth LPF (Inner PID Output)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Text(
+                text = String.format(
+                    Locale.US,
+                    "fs = %.1f Hz | Valid Cutoff (fc): 0.1 – %.1f Hz",
+                    previewFsHz,
+                    (previewNyquistHz - 0.1).coerceAtLeast(0.1)
+                ),
+                fontSize = 11.sp,
+                color = Color.Gray
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = filterCutoffHz,
+                    onValueChange = { filterCutoffHz = it },
+                    label = { Text("Cutoff (Hz)") },
+                    modifier = Modifier.weight(1.2f),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = filterOrder,
+                    onValueChange = { filterOrder = it },
+                    label = { Text("Order") },
+                    modifier = Modifier.weight(0.8f),
+                    singleLine = true
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = enableFilter, onCheckedChange = { enableFilter = it })
+                    Text("LPF", fontSize = 13.sp)
+                }
+            }
+
+            HorizontalDivider()
+
+            // 6. OUTER PID (ANGULAR RATE -> TORQUE LOOP)
             Text("Outer PID (Angular Rate -> Torque)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedTextField(kpOuter, { kpOuter = it }, label = { Text("Kp Rate") }, modifier = Modifier.weight(1f), singleLine = true)
@@ -210,7 +300,7 @@ fun AxisControlSection(title: String, axis: CascadeAxisController, telemetry: Ax
                 OutlinedTextField(dtOuter, { dtOuter = it }, label = { Text("Ts (ms)") }, modifier = Modifier.weight(1f), singleLine = true)
             }
 
-            // 6. ENABLE CHECKBOXES & APPLY BUTTON
+            // 7. ENABLE CHECKBOXES & APPLY BUTTON
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = enableInner, onCheckedChange = { enableInner = it })
@@ -225,14 +315,32 @@ fun AxisControlSection(title: String, axis: CascadeAxisController, telemetry: Ax
                     axis.anglePID.kp = kpInner.toDoubleOrNull() ?: 0.0
                     axis.anglePID.ki = kiInner.toDoubleOrNull() ?: 0.0
                     axis.anglePID.kd = kdInner.toDoubleOrNull() ?: 0.0
-                    axis.anglePID.setSaturationLimits(minSatInner.toDoubleOrNull() ?: -250.0, maxSatInner.toDoubleOrNull() ?: 250.0)
+                    axis.anglePID.setSaturationLimits(
+                        minSatInner.toDoubleOrNull() ?: -250.0,
+                        maxSatInner.toDoubleOrNull() ?: 250.0
+                    )
                     axis.sampleTimeAngleMs = (dtInner.toLongOrNull() ?: 10L).coerceAtLeast(1L)
+
+                    // Configure Butterworth LPF using updated sampleTimeAngleMs
+                    val requestedCutoff = filterCutoffHz.toDoubleOrNull() ?: 15.0
+                    val requestedOrder = filterOrder.toIntOrNull() ?: 2
+                    val appliedCutoff = axis.configureInnerOutputFilter(
+                        cutoffHz = requestedCutoff,
+                        order = requestedOrder,
+                        enabled = enableFilter
+                    )
+                    filterCutoffHz = String.format(Locale.US, "%.2f", appliedCutoff)
+                    filterOrder = axis.innerFilterOrder.toString()
+
                     if (enableInner) axis.enableAngle = true else axis.stopAngle()
 
                     axis.ratePID.kp = kpOuter.toDoubleOrNull() ?: 0.0
                     axis.ratePID.ki = kiOuter.toDoubleOrNull() ?: 0.0
                     axis.ratePID.kd = kdOuter.toDoubleOrNull() ?: 0.0
-                    axis.ratePID.setSaturationLimits(minSatOuter.toDoubleOrNull() ?: -1000.0, maxSatOuter.toDoubleOrNull() ?: 1000.0)
+                    axis.ratePID.setSaturationLimits(
+                        minSatOuter.toDoubleOrNull() ?: -1000.0,
+                        maxSatOuter.toDoubleOrNull() ?: 1000.0
+                    )
                     axis.sampleTimeRateMs = (dtOuter.toLongOrNull() ?: 10L).coerceAtLeast(1L)
                     if (enableOuter) axis.enableRate = true else axis.stopRate()
                 }) {
@@ -242,12 +350,12 @@ fun AxisControlSection(title: String, axis: CascadeAxisController, telemetry: Ax
 
             HorizontalDivider()
 
-            // 7. DEDICATED BOX BELOW THE PID WINDOW FOR FINAL APPLIED OUTPUT TORQUE
+            // 8. DEDICATED BOX BELOW THE PID WINDOW FOR FINAL APPLIED OUTPUT TORQUE
             TelemetryWindow(
                 label = "FINAL APPLIED OUTPUT TORQUE (${axis.axisName})",
                 value = String.format(Locale.US, "%.2f", telemetry.torqueOutput),
                 subLabel = String.format(Locale.US, "Rate Error: %.2f °/s", telemetry.rateError),
-                valueColor = Color(0xFF40C4FF), // Cyan highlight for Final Applied Torque
+                valueColor = Color(0xFF40C4FF),
                 modifier = Modifier.fillMaxWidth()
             )
         }
