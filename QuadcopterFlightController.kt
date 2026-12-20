@@ -42,13 +42,22 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
 
     val usbController = UsbSerialController(context)
 
-    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-    private val rotationSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-    private val gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-
     // Sensor arrays: [0] = Roll, [1] = Pitch, [2] = Yaw
     @Volatile private var angles = DoubleArray(3)
     @Volatile private var rates = DoubleArray(3)
+
+    // Embedded Web Server + Hotspot controller streaming [Pitch Rate, Roll Rate, Yaw Rate]
+    val rateServer = RateTelemetryServer(context) {
+        AngularRateSample(
+            pitchRate = rates[1],
+            rollRate = rates[0],
+            yawRate = rates[2]
+        )
+    }
+
+    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    private val rotationSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    private val gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
     // Final PID output Torque array sent via USB in order: [0] = Pitch, [1] = Roll, [2] = Yaw
     val finalTorqueArray = DoubleArray(3)
@@ -77,7 +86,7 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
             while (isActive) {
                 val now = System.currentTimeMillis()
 
-                // 1. Independent Inner Angle PID Loops (Real-time execution)
+                // 1. Independent Inner Angle PID Loops
                 if (now - lastPitchAngleTick >= pitchController.sampleTimeAngleMs) {
                     pitchController.stepAngle(angles[1])
                     lastPitchAngleTick = now
@@ -91,7 +100,7 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
                     lastYawAngleTick = now
                 }
 
-                // 2. Independent Outer Rate -> Torque PID Loops (Real-time execution)
+                // 2. Independent Outer Rate -> Torque PID Loops
                 var rateUpdated = false
                 if (now - lastPitchRateTick >= pitchController.sampleTimeRateMs) {
                     pitchController.stepRate(rates[1])
@@ -109,7 +118,7 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
                     rateUpdated = true
                 }
 
-                // Pack the 3 final Torque outputs into the ordered array [Pitch, Roll, Yaw] and send via USB
+                // Pack the 3 final Torque outputs into [Pitch, Roll, Yaw] and send via USB
                 if (rateUpdated) {
                     finalTorqueArray[INDEX_PITCH] = if (pitchController.enableRate) pitchController.ratePID.currentOutput else 0.0
                     finalTorqueArray[INDEX_ROLL]  = if (rollController.enableRate)  rollController.ratePID.currentOutput  else 0.0
@@ -139,12 +148,12 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
         rollController.stopAngle(); rollController.stopRate()
         yawController.stopAngle(); yawController.stopRate()
 
-        // Zero the torque array and transmit one final safe zero-torque command
         finalTorqueArray[INDEX_PITCH] = 0.0
         finalTorqueArray[INDEX_ROLL] = 0.0
         finalTorqueArray[INDEX_YAW] = 0.0
         usbController.sendTorqueArray(finalTorqueArray)
 
+        rateServer.cleanup()
         usbController.unregister()
         sensorManager?.unregisterListener(this)
     }
@@ -160,7 +169,7 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
             measuredAngle = angle,
             measuredRate = rate,
             angleError = liveAngleError,
-            anglePIDOutput = ctrl.anglePID.currentOutput,
+            anglePIDOutput = ctrl.filteredAnglePIDOutput,
             rateError = ctrl.ratePID.currentError,
             torqueOutput = if (ctrl.enableRate) ctrl.ratePID.currentOutput else 0.0
         )
@@ -177,9 +186,9 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
             val orientation = FloatArray(3)
             SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
             SensorManager.getOrientation(rotationMatrix, orientation)
-            angles[0] = Math.toDegrees(orientation[2].toDouble()) // Roll (Y-axis rotation)
-            angles[1] = Math.toDegrees(orientation[1].toDouble()) // Pitch (X-axis rotation)
-            angles[2] = Math.toDegrees(orientation[0].toDouble()) // Yaw (Z-axis rotation)
+            angles[0] = Math.toDegrees(orientation[2].toDouble()) // Roll
+            angles[1] = Math.toDegrees(orientation[1].toDouble()) // Pitch
+            angles[2] = Math.toDegrees(orientation[0].toDouble()) // Yaw
         } else if (event.sensor.type == Sensor.TYPE_GYROSCOPE) {
             rates[0] = Math.toDegrees(event.values[1].toDouble()) // Roll Rate (Y-axis gyro)
             rates[1] = Math.toDegrees(event.values[0].toDouble()) // Pitch Rate (X-axis gyro)
