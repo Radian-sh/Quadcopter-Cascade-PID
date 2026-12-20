@@ -1,11 +1,6 @@
 package com.banumusateam.digitalpid
 
-import android.annotation.SuppressLint
 import android.content.Context
-import android.net.wifi.WifiManager
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,12 +25,15 @@ data class AngularRateSample(
 )
 
 class RateTelemetryServer(
-    private val context: Context,
+    @Suppress("UNUSED_PARAMETER") context: Context,
     private val rateProvider: () -> AngularRateSample
 ) {
     companion object {
         const val DEFAULT_PORT = 8080
+        const val MIN_PORT = 1000
+        const val MAX_PORT = 9999
         const val DEFAULT_SAMPLE_TIME_MS = 100L
+        private const val NO_NETWORK_LABEL = "No Network"
     }
 
     private data class SseClient(
@@ -52,9 +50,8 @@ class RateTelemetryServer(
     @Volatile
     private var sampleTimeMs: Long = DEFAULT_SAMPLE_TIME_MS
 
-    // Hotspot management (Android 8.0+ LocalOnlyHotspot)
-    private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-    private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
+    @Volatile
+    private var activePort: Int = DEFAULT_PORT
 
     private val _isServerRunning = MutableStateFlow(false)
     val isServerRunning: StateFlow<Boolean> = _isServerRunning
@@ -65,149 +62,53 @@ class RateTelemetryServer(
     private val _serverUrl = MutableStateFlow("")
     val serverUrl: StateFlow<String> = _serverUrl
 
-    private val _isHotspotOn = MutableStateFlow(false)
-    val isHotspotOn: StateFlow<Boolean> = _isHotspotOn
-
-    private val _hotspotStatus = MutableStateFlow("Hotspot OFF")
-    val hotspotStatus: StateFlow<String> = _hotspotStatus
-
     private val _detectedIp = MutableStateFlow(detectLocalIpAddress())
     val detectedIp: StateFlow<String> = _detectedIp
 
-    // =========================================================================
-    // 1. HOTSPOT CONTROL (ON / OFF)
-    // =========================================================================
-
-    @SuppressLint("MissingPermission")
-    @Suppress("DEPRECATION")
-    fun startHotspot() {
-        if (_isHotspotOn.value) return
-        val wm = wifiManager
-        if (wm == null) {
-            _hotspotStatus.value = "Wi-Fi hardware unavailable"
-            return
-        }
-
-        _hotspotStatus.value = "Starting Hotspot..."
-        try {
-            wm.startLocalOnlyHotspot(
-                object : WifiManager.LocalOnlyHotspotCallback() {
-                    override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
-                        super.onStarted(reservation)
-                        hotspotReservation = reservation
-                        _isHotspotOn.value = true
-
-                        val ssid: String
-                        val password: String
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            val cfg = reservation.softApConfiguration
-                            ssid = cfg.ssid ?: "AndroidHotspot"
-                            password = cfg.passphrase ?: "(none)"
-                        } else {
-                            val cfg = reservation.wifiConfiguration
-                            ssid = cfg?.SSID ?: "AndroidHotspot"
-                            password = cfg?.preSharedKey ?: "(none)"
-                        }
-
-                        _hotspotStatus.value = "Hotspot ON | SSID: $ssid | Pass: $password"
-
-                        // Wait briefly for the hotspot network interface IP to come up
-                        serverScope.launch {
-                            delay(800L)
-                            val newIp = detectLocalIpAddress()
-                            _detectedIp.value = newIp
-                            if (_isServerRunning.value) {
-                                _serverUrl.value = "http://$newIp:$DEFAULT_PORT"
-                            }
-                        }
-                    }
-
-                    override fun onStopped() {
-                        super.onStopped()
-                        hotspotReservation = null
-                        _isHotspotOn.value = false
-                        _hotspotStatus.value = "Hotspot Stopped"
-                    }
-
-                    override fun onFailed(reason: Int) {
-                        super.onFailed(reason)
-                        hotspotReservation = null
-                        _isHotspotOn.value = false
-                        val reasonText = when (reason) {
-                            ERROR_NO_CHANNEL -> "No Wi-Fi channel available"
-                            ERROR_GENERIC -> "Enable Location / Turn off active Wi-Fi tethering"
-                            ERROR_INCOMPATIBLE_MODE -> "Turn off existing system Hotspot first"
-                            ERROR_TETHERING_DISALLOWED -> "Hotspot disallowed by device policy"
-                            else -> "Error code $reason"
-                        }
-                        _hotspotStatus.value = "Hotspot Failed: $reasonText"
-                    }
-                },
-                Handler(Looper.getMainLooper())
-            )
-        } catch (se: SecurityException) {
-            _isHotspotOn.value = false
-            _hotspotStatus.value = "Hotspot Permission Denied"
-        } catch (e: Exception) {
-            _isHotspotOn.value = false
-            _hotspotStatus.value = "Hotspot Error: ${e.message}"
+    fun refreshIpAddress() {
+        val currentIp = detectLocalIpAddress()
+        _detectedIp.value = currentIp
+        if (_isServerRunning.value) {
+            _serverUrl.value = formatServerUrl(currentIp, activePort)
         }
     }
-
-    fun stopHotspot() {
-        try {
-            hotspotReservation?.close()
-        } catch (ignored: Exception) {}
-        hotspotReservation = null
-        _isHotspotOn.value = false
-        _hotspotStatus.value = "Hotspot OFF"
-    }
-
-    // =========================================================================
-    // 2. WEB SERVER CONTROL (ON / OFF) & LIVE STREAMING
-    // =========================================================================
 
     fun updateSampleTime(newSampleTimeMs: Long) {
         sampleTimeMs = newSampleTimeMs.coerceIn(10L, 5000L)
-    }
-
-    fun toggleServer(ipAddress: String, requestedSampleTimeMs: Long, port: Int = DEFAULT_PORT) {
         if (_isServerRunning.value) {
-            stopServer()
-        } else {
-            startServer(ipAddress, requestedSampleTimeMs, port)
+            _serverStatus.value = "Server ON (Port $activePort | dt = ${sampleTimeMs} ms)"
         }
     }
 
-    fun startServer(ipAddress: String, requestedSampleTimeMs: Long, port: Int = DEFAULT_PORT) {
-        if (_isServerRunning.value) return
-        updateSampleTime(requestedSampleTimeMs)
+    fun toggleServer(requestedPort: Int, requestedSampleTimeMs: Long) {
+        if (_isServerRunning.value) {
+            stopServer()
+        } else {
+            startServer(requestedPort, requestedSampleTimeMs)
+        }
+    }
 
-        val cleanIp = ipAddress.trim().ifEmpty { "0.0.0.0" }
+    fun startServer(requestedPort: Int, requestedSampleTimeMs: Long) {
+        if (_isServerRunning.value) return
+
+        val safePort = if (requestedPort in MIN_PORT..MAX_PORT) requestedPort else DEFAULT_PORT
+        activePort = safePort
+        sampleTimeMs = requestedSampleTimeMs.coerceIn(10L, 5000L)
 
         serverScope.launch {
             try {
                 val socket = ServerSocket()
                 socket.reuseAddress = true
+                // Bind to all active phone network interfaces (Wi-Fi / Hotspot) on chosen port
+                socket.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), safePort))
 
-                var boundDisplayIp = cleanIp
-                try {
-                    val bindAddr = InetAddress.getByName(cleanIp)
-                    socket.bind(InetSocketAddress(bindAddr, port))
-                } catch (bindEx: Exception) {
-                    // Fallback to 0.0.0.0 if the typed IP is not currently assigned to a phone interface
-                    socket.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), port))
-                    boundDisplayIp = detectLocalIpAddress()
-                }
-
-                if (boundDisplayIp == "0.0.0.0") {
-                    boundDisplayIp = detectLocalIpAddress()
-                }
+                val currentIp = detectLocalIpAddress()
+                _detectedIp.value = currentIp
 
                 serverSocket = socket
                 _isServerRunning.value = true
-                _serverUrl.value = "http://$boundDisplayIp:$port"
-                _serverStatus.value = "Server ON (dt = ${sampleTimeMs} ms)"
+                _serverUrl.value = formatServerUrl(currentIp, safePort)
+                _serverStatus.value = "Server ON (Port $safePort | dt = ${sampleTimeMs} ms)"
 
                 startAcceptLoop(socket)
                 startBroadcastLoop()
@@ -242,8 +143,15 @@ class RateTelemetryServer(
 
     fun cleanup() {
         stopServer()
-        stopHotspot()
         serverScope.cancel()
+    }
+
+    private fun formatServerUrl(ip: String, port: Int): String {
+        return if (ip == NO_NETWORK_LABEL) {
+            "Connect to Wi-Fi or Hotspot (Port $port)"
+        } else {
+            "http://$ip:$port"
+        }
     }
 
     private fun startAcceptLoop(socket: ServerSocket) {
@@ -272,7 +180,6 @@ class RateTelemetryServer(
                 return
             }
 
-            // Drain remaining HTTP request headers
             while (true) {
                 val line = reader.readLine() ?: break
                 if (line.isEmpty()) break
@@ -283,7 +190,7 @@ class RateTelemetryServer(
 
             when (path) {
                 "/stream" -> {
-                    client.soTimeout = 0 // Keep SSE connection open
+                    client.soTimeout = 0
                     writer.write(
                         "HTTP/1.1 200 OK\r\n" +
                             "Content-Type: text/event-stream\r\n" +
@@ -384,7 +291,6 @@ class RateTelemetryServer(
                 for (addr in ni.inetAddresses.toList()) {
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         val ip = addr.hostAddress ?: continue
-                        // Prefer Android Hotspot / Wi-Fi interfaces (ap0, wlan0, swlan0)
                         if (ni.name.startsWith("ap") || ni.name.startsWith("wlan") || ni.name.startsWith("swlan")) {
                             return ip
                         }
@@ -394,7 +300,7 @@ class RateTelemetryServer(
             }
             if (fallbackIp != null) return fallbackIp
         } catch (ignored: Exception) {}
-        return "0.0.0.0"
+        return NO_NETWORK_LABEL
     }
 
     private fun closeQuietly(socket: Socket) {
@@ -404,7 +310,7 @@ class RateTelemetryServer(
     }
 
     // =========================================================================
-    // 3. EMBEDDED OFFLINE HTML + JAVASCRIPT REAL-TIME 3-AXIS PLOTTER
+    // EMBEDDED OFFLINE HTML + JAVASCRIPT REAL-TIME 3-AXIS PLOTTER
     // =========================================================================
 
     private fun buildDashboardHtml(): String {
@@ -532,7 +438,7 @@ class RateTelemetryServer(
 </div>
 
 <script>
-  var MAX_POINTS = 150; // 15 seconds of history at 100 ms step
+  var MAX_POINTS = 150;
   var paused = false;
   var times = [];
   var pitchData = [];
@@ -579,7 +485,6 @@ class RateTelemetryServer(
     var plotW = w - padL - padR;
     var plotH = h - padT - padB;
 
-    // Determine symmetric Y-axis bounds (minimum +/- 30 deg/s)
     var maxAbs = 30.0;
     for (var i = 0; i < data.length; i++) {
       var a = Math.abs(data[i]);
@@ -589,8 +494,6 @@ class RateTelemetryServer(
     var minY = -maxAbs;
     var maxY = maxAbs;
 
-    // Horizontal grid lines & Y labels
-    ctx.strokeStyle = '#1e293b';
     ctx.fillStyle = '#94a3b8';
     ctx.font = '11px monospace';
     ctx.textAlign = 'right';
@@ -612,7 +515,6 @@ class RateTelemetryServer(
       ctx.fillText(yVal.toFixed(0), padL - 8, yPos);
     }
 
-    // X-axis time labels
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     if (times.length > 1) {
@@ -628,7 +530,6 @@ class RateTelemetryServer(
       ctx.fillText('Time (s)', padL + plotW / 2, padT + plotH + 8);
     }
 
-    // Plot waveform
     if (data.length > 1) {
       ctx.beginPath();
       ctx.strokeStyle = color;
@@ -672,7 +573,6 @@ class RateTelemetryServer(
     renderAll();
   }
 
-  // Fixed 100 ms (or configured server dt) plot stepping timer
   function resetPlotTimer(intervalMs) {
     if (plotTimer) clearInterval(plotTimer);
     stepMs = Math.max(20, intervalMs || 100);
