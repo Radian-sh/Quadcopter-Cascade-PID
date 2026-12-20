@@ -1,30 +1,26 @@
 package com.banumusateam.digitalpid
 
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
@@ -169,55 +165,32 @@ fun UnifiedQuadcopterScreen(fc: QuadcopterFlightController) {
 
 @Composable
 fun RateServerControlCard(server: RateTelemetryServer) {
-    val context = LocalContext.current
     val isServerRunning by server.isServerRunning.collectAsState()
     val serverStatus by server.serverStatus.collectAsState()
     val serverUrl by server.serverUrl.collectAsState()
-    val isHotspotOn by server.isHotspotOn.collectAsState()
-    val hotspotStatus by server.hotspotStatus.collectAsState()
     val detectedIp by server.detectedIp.collectAsState()
 
-    var ipInput by remember { mutableStateOf(detectedIp) }
+    var portInput by remember { mutableStateOf(RateTelemetryServer.DEFAULT_PORT.toString()) }
     var sampleTimeInput by remember { mutableStateOf(RateTelemetryServer.DEFAULT_SAMPLE_TIME_MS.toString()) }
 
-    // Automatically refresh IP text box when Hotspot provides a new IP
-    LaunchedEffect(detectedIp) {
-        if (!isServerRunning && detectedIp.isNotBlank()) {
-            ipInput = detectedIp
-        }
-    }
-
-    // Runtime permission launcher for Android LocalOnlyHotspot
-    val hotspotPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        val allGranted = results.values.all { it }
-        if (allGranted) {
-            server.startHotspot()
-        }
-    }
-
-    val requiredHotspotPermissions = remember {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(
-                Manifest.permission.NEARBY_WIFI_DEVICES,
-                Manifest.permission.ACCESS_FINE_LOCATION
-            )
-        } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    // Keep the smartphone's current IP address up to date automatically
+    LaunchedEffect(Unit) {
+        while (true) {
+            server.refreshIpAddress()
+            delay(2000L)
         }
     }
 
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                "Angular Rate Web Server & Hotspot (Pitch / Roll / Yaw)",
+                "Angular Rate Web Server (Pitch / Roll / Yaw)",
                 fontWeight = FontWeight.Bold,
                 fontSize = 16.sp
             )
 
             Text(
-                text = "Server: $serverStatus",
+                text = "Status: $serverStatus",
                 color = if (isServerRunning) Color(0xFF2E7D32) else Color.Gray,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold
@@ -233,81 +206,73 @@ fun RateServerControlCard(server: RateTelemetryServer) {
                 )
             }
 
-            Text(
-                text = hotspotStatus,
-                color = if (isHotspotOn) Color(0xFF2E7D32) else Color.DarkGray,
-                fontSize = 12.sp
+            // Read-Only Server IP Address (Smartphone's Current IP)
+            OutlinedTextField(
+                value = detectedIp,
+                onValueChange = {},
+                readOnly = true,
+                label = { Text("Server IP Address (Phone Current IP)") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
             )
 
-            // IP Address and Sampling Time Text Boxes
+            // Editable 4-Digit Port and Sampling Time Text Boxes
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedTextField(
-                    value = ipInput,
-                    onValueChange = { ipInput = it },
-                    label = { Text("Server IP Address") },
-                    modifier = Modifier.weight(1.3f),
+                    value = portInput,
+                    onValueChange = { input ->
+                        // Allow only digits up to 4 characters (e.g., 8080)
+                        portInput = input.filter { it.isDigit() }.take(4)
+                    },
+                    label = { Text("Port (4-digit)") },
+                    modifier = Modifier.weight(1f),
                     singleLine = true,
-                    enabled = !isServerRunning
+                    enabled = !isServerRunning,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                 )
                 OutlinedTextField(
                     value = sampleTimeInput,
-                    onValueChange = {
-                        sampleTimeInput = it
-                        val parsed = it.toLongOrNull()
+                    onValueChange = { input ->
+                        val digitsOnly = input.filter { it.isDigit() }
+                        sampleTimeInput = digitsOnly
+                        val parsed = digitsOnly.toLongOrNull()
                         if (parsed != null && parsed >= 10L) {
                             server.updateSampleTime(parsed)
                         }
                     },
                     label = { Text("Sample (ms)") },
-                    modifier = Modifier.weight(0.9f),
-                    singleLine = true
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                 )
             }
 
-            // Server ON/OFF and Hotspot Permission + ON/OFF Buttons
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = {
-                        val dtMs = (sampleTimeInput.toLongOrNull() ?: 100L).coerceIn(10L, 5000L)
-                        sampleTimeInput = dtMs.toString()
-                        server.toggleServer(ipInput, dtMs)
-                    },
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isServerRunning) Color(0xFFC62828) else Color(0xFF2E7D32)
-                    )
-                ) {
-                    Text(if (isServerRunning) "Server: OFF" else "Server: ON")
-                }
+            // Server ON / OFF Button
+            Button(
+                onClick = {
+                    val parsedPort = portInput.toIntOrNull()
+                    val validPort = if (parsedPort != null && parsedPort in RateTelemetryServer.MIN_PORT..RateTelemetryServer.MAX_PORT) {
+                        parsedPort
+                    } else {
+                        RateTelemetryServer.DEFAULT_PORT
+                    }
+                    portInput = validPort.toString()
 
-                Button(
-                    onClick = {
-                        if (isHotspotOn) {
-                            server.stopHotspot()
-                        } else {
-                            val hasAll = requiredHotspotPermissions.all { perm ->
-                                ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
-                            }
-                            if (hasAll) {
-                                server.startHotspot()
-                            } else {
-                                hotspotPermissionLauncher.launch(requiredHotspotPermissions)
-                            }
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isHotspotOn) Color(0xFFEF6C00) else MaterialTheme.colorScheme.secondary
-                    )
-                ) {
-                    Text(if (isHotspotOn) "Hotspot: OFF" else "Hotspot: ON")
-                }
+                    val dtMs = (sampleTimeInput.toLongOrNull() ?: RateTelemetryServer.DEFAULT_SAMPLE_TIME_MS)
+                        .coerceIn(10L, 5000L)
+                    sampleTimeInput = dtMs.toString()
+
+                    server.toggleServer(validPort, dtMs)
+                },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isServerRunning) Color(0xFFC62828) else Color(0xFF2E7D32)
+                )
+            ) {
+                Text(if (isServerRunning) "Server: OFF" else "Server: ON")
             }
         }
     }
