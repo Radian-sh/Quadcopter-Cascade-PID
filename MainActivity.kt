@@ -1,8 +1,13 @@
 package com.banumusateam.digitalpid
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -14,10 +19,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
@@ -27,7 +34,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // CRASH CATCHER: Attempts to start the controller, captures the exact error if it fails
         try {
             flightController = QuadcopterFlightController(this)
             flightController?.startController()
@@ -79,7 +85,7 @@ fun UnifiedQuadcopterScreen(fc: QuadcopterFlightController) {
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         // =====================================================================
-        // TOP BAR: USB OTG SERIAL CONNECTION & HARDWARE HANDSHAKE
+        // 1. TOP WINDOW: USB OTG SERIAL CONNECTION & HARDWARE HANDSHAKE
         // =====================================================================
         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -87,8 +93,8 @@ fun UnifiedQuadcopterScreen(fc: QuadcopterFlightController) {
                 Text(
                     text = "Status: $usbStatus",
                     color = when {
-                        isHandshakeConnected -> Color(0xFF2E7D32) // Green when handshake OK
-                        isUsbConnected -> Color(0xFFEF6C00)       // Orange while waiting for handshake
+                        isHandshakeConnected -> Color(0xFF2E7D32)
+                        isUsbConnected -> Color(0xFFEF6C00)
                         else -> Color.Gray
                     },
                     fontSize = 13.sp
@@ -119,7 +125,6 @@ fun UnifiedQuadcopterScreen(fc: QuadcopterFlightController) {
                     }
                 }
 
-                // Read-only Handshake Indicator Checkbox (Checked when handshake succeeds, OFF otherwise)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -149,11 +154,162 @@ fun UnifiedQuadcopterScreen(fc: QuadcopterFlightController) {
         }
 
         // =====================================================================
-        // ALL THREE ANGLES IN ONE UNIFIED SECTION VIEW
+        // 2. SERVER WINDOW (BETWEEN USB AND SECTION 1 PITCH AXIS CONTROL)
+        // =====================================================================
+        RateServerControlCard(fc.rateServer)
+
+        // =====================================================================
+        // 3. ALL THREE ANGLES IN ONE UNIFIED SECTION VIEW
         // =====================================================================
         AxisControlSection("SECTION 1: PITCH AXIS CONTROL", fc.pitchController, telemetry.pitch)
         AxisControlSection("SECTION 2: ROLL AXIS CONTROL", fc.rollController, telemetry.roll)
         AxisControlSection("SECTION 3: YAW AXIS CONTROL", fc.yawController, telemetry.yaw)
+    }
+}
+
+@Composable
+fun RateServerControlCard(server: RateTelemetryServer) {
+    val context = LocalContext.current
+    val isServerRunning by server.isServerRunning.collectAsState()
+    val serverStatus by server.serverStatus.collectAsState()
+    val serverUrl by server.serverUrl.collectAsState()
+    val isHotspotOn by server.isHotspotOn.collectAsState()
+    val hotspotStatus by server.hotspotStatus.collectAsState()
+    val detectedIp by server.detectedIp.collectAsState()
+
+    var ipInput by remember { mutableStateOf(detectedIp) }
+    var sampleTimeInput by remember { mutableStateOf(RateTelemetryServer.DEFAULT_SAMPLE_TIME_MS.toString()) }
+
+    // Automatically refresh IP text box when Hotspot provides a new IP
+    LaunchedEffect(detectedIp) {
+        if (!isServerRunning && detectedIp.isNotBlank()) {
+            ipInput = detectedIp
+        }
+    }
+
+    // Runtime permission launcher for Android LocalOnlyHotspot
+    val hotspotPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val allGranted = results.values.all { it }
+        if (allGranted) {
+            server.startHotspot()
+        }
+    }
+
+    val requiredHotspotPermissions = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(
+                Manifest.permission.NEARBY_WIFI_DEVICES,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            )
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                "Angular Rate Web Server & Hotspot (Pitch / Roll / Yaw)",
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp
+            )
+
+            Text(
+                text = "Server: $serverStatus",
+                color = if (isServerRunning) Color(0xFF2E7D32) else Color.Gray,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            if (serverUrl.isNotEmpty()) {
+                Text(
+                    text = "Open in Browser: $serverUrl",
+                    color = Color(0xFF1565C0),
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+            }
+
+            Text(
+                text = hotspotStatus,
+                color = if (isHotspotOn) Color(0xFF2E7D32) else Color.DarkGray,
+                fontSize = 12.sp
+            )
+
+            // IP Address and Sampling Time Text Boxes
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = ipInput,
+                    onValueChange = { ipInput = it },
+                    label = { Text("Server IP Address") },
+                    modifier = Modifier.weight(1.3f),
+                    singleLine = true,
+                    enabled = !isServerRunning
+                )
+                OutlinedTextField(
+                    value = sampleTimeInput,
+                    onValueChange = {
+                        sampleTimeInput = it
+                        val parsed = it.toLongOrNull()
+                        if (parsed != null && parsed >= 10L) {
+                            server.updateSampleTime(parsed)
+                        }
+                    },
+                    label = { Text("Sample (ms)") },
+                    modifier = Modifier.weight(0.9f),
+                    singleLine = true
+                )
+            }
+
+            // Server ON/OFF and Hotspot Permission + ON/OFF Buttons
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        val dtMs = (sampleTimeInput.toLongOrNull() ?: 100L).coerceIn(10L, 5000L)
+                        sampleTimeInput = dtMs.toString()
+                        server.toggleServer(ipInput, dtMs)
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isServerRunning) Color(0xFFC62828) else Color(0xFF2E7D32)
+                    )
+                ) {
+                    Text(if (isServerRunning) "Server: OFF" else "Server: ON")
+                }
+
+                Button(
+                    onClick = {
+                        if (isHotspotOn) {
+                            server.stopHotspot()
+                        } else {
+                            val hasAll = requiredHotspotPermissions.all { perm ->
+                                ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+                            }
+                            if (hasAll) {
+                                server.startHotspot()
+                            } else {
+                                hotspotPermissionLauncher.launch(requiredHotspotPermissions)
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isHotspotOn) Color(0xFFEF6C00) else MaterialTheme.colorScheme.secondary
+                    )
+                ) {
+                    Text(if (isHotspotOn) "Hotspot: OFF" else "Hotspot: ON")
+                }
+            }
+        }
     }
 }
 
@@ -181,7 +337,6 @@ fun AxisControlSection(title: String, axis: CascadeAxisController, telemetry: Ax
     var maxSatOuter by remember(axis) { mutableStateOf(axis.ratePID.maxOutput.toString()) }
     var enableOuter by remember(axis) { mutableStateOf(axis.enableRate) }
 
-    // Calculate live Nyquist limit from currently entered Inner PID Ts (ms)
     val previewTsMs = (dtInner.toLongOrNull() ?: axis.sampleTimeAngleMs).coerceAtLeast(1L)
     val previewFsHz = 1000.0 / previewTsMs.toDouble()
     val previewNyquistHz = previewFsHz / 2.0
@@ -321,7 +476,6 @@ fun AxisControlSection(title: String, axis: CascadeAxisController, telemetry: Ax
                     )
                     axis.sampleTimeAngleMs = (dtInner.toLongOrNull() ?: 10L).coerceAtLeast(1L)
 
-                    // Configure Butterworth LPF using updated sampleTimeAngleMs
                     val requestedCutoff = filterCutoffHz.toDoubleOrNull() ?: 15.0
                     val requestedOrder = filterOrder.toIntOrNull() ?: 2
                     val appliedCutoff = axis.configureInnerOutputFilter(
