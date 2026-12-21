@@ -27,7 +27,7 @@ data class QuadcopterTelemetry(
 class QuadcopterFlightController(context: Context) : SensorEventListener {
 
     companion object {
-        // 400 milliseconds refresh period for display windows
+        // 400 milliseconds refresh period for phone display windows
         private const val UI_UPDATE_INTERVAL_MS = 400L
 
         // Fixed array index order for USB transmission: [Pitch, Roll, Yaw]
@@ -46,21 +46,32 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
     @Volatile private var angles = DoubleArray(3)
     @Volatile private var rates = DoubleArray(3)
 
-    // Embedded Web Server + Hotspot controller streaming [Pitch Rate, Roll Rate, Yaw Rate]
+    // Final PID output Torque array sent via USB in order: [0] = Pitch, [1] = Roll, [2] = Yaw
+    val finalTorqueArray = DoubleArray(3)
+
+    // Thread-safe volatile mirror for web server streaming across Dispatchers.IO
+    @Volatile private var appliedPitchTorque: Double = 0.0
+    @Volatile private var appliedRollTorque: Double = 0.0
+    @Volatile private var appliedYawTorque: Double = 0.0
+
+    // Embedded Web Server streaming Angular Speeds (at server dt) and Final Output Torques (at each section's PID Ts)
     val rateServer = RateTelemetryServer(context) {
-        AngularRateSample(
+        TelemetryStreamSnapshot(
             pitchRate = rates[1],
             rollRate = rates[0],
-            yawRate = rates[2]
+            yawRate = rates[2],
+            pitchTorque = appliedPitchTorque,
+            rollTorque = appliedRollTorque,
+            yawTorque = appliedYawTorque,
+            pitchSampleTimeMs = pitchController.sampleTimeRateMs,
+            rollSampleTimeMs = rollController.sampleTimeRateMs,
+            yawSampleTimeMs = yawController.sampleTimeRateMs
         )
     }
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val rotationSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
     private val gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-
-    // Final PID output Torque array sent via USB in order: [0] = Pitch, [1] = Roll, [2] = Yaw
-    val finalTorqueArray = DoubleArray(3)
 
     private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var controlLoopJob: Job? = null
@@ -118,11 +129,19 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
                     rateUpdated = true
                 }
 
-                // Pack the 3 final Torque outputs into [Pitch, Roll, Yaw] and send via USB
+                // Pack the 3 final Torque outputs into [Pitch, Roll, Yaw] for USB and Web Server
                 if (rateUpdated) {
-                    finalTorqueArray[INDEX_PITCH] = if (pitchController.enableRate) pitchController.ratePID.currentOutput else 0.0
-                    finalTorqueArray[INDEX_ROLL]  = if (rollController.enableRate)  rollController.ratePID.currentOutput  else 0.0
-                    finalTorqueArray[INDEX_YAW]   = if (yawController.enableRate)   yawController.ratePID.currentOutput   else 0.0
+                    val pTorque = if (pitchController.enableRate) pitchController.ratePID.currentOutput else 0.0
+                    val rTorque = if (rollController.enableRate) rollController.ratePID.currentOutput else 0.0
+                    val yTorque = if (yawController.enableRate) yawController.ratePID.currentOutput else 0.0
+
+                    appliedPitchTorque = pTorque
+                    appliedRollTorque = rTorque
+                    appliedYawTorque = yTorque
+
+                    finalTorqueArray[INDEX_PITCH] = pTorque
+                    finalTorqueArray[INDEX_ROLL] = rTorque
+                    finalTorqueArray[INDEX_YAW] = yTorque
 
                     usbController.sendTorqueArray(finalTorqueArray)
                 }
@@ -147,6 +166,10 @@ class QuadcopterFlightController(context: Context) : SensorEventListener {
         pitchController.stopAngle(); pitchController.stopRate()
         rollController.stopAngle(); rollController.stopRate()
         yawController.stopAngle(); yawController.stopRate()
+
+        appliedPitchTorque = 0.0
+        appliedRollTorque = 0.0
+        appliedYawTorque = 0.0
 
         finalTorqueArray[INDEX_PITCH] = 0.0
         finalTorqueArray[INDEX_ROLL] = 0.0
