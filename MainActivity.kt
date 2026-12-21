@@ -30,6 +30,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // CRASH CATCHER: Captures startup errors and displays them on screen if initialization fails
         try {
             flightController = QuadcopterFlightController(this)
             flightController?.startController()
@@ -89,8 +90,8 @@ fun UnifiedQuadcopterScreen(fc: QuadcopterFlightController) {
                 Text(
                     text = "Status: $usbStatus",
                     color = when {
-                        isHandshakeConnected -> Color(0xFF2E7D32)
-                        isUsbConnected -> Color(0xFFEF6C00)
+                        isHandshakeConnected -> Color(0xFF2E7D32) // Green when handshake OK
+                        isUsbConnected -> Color(0xFFEF6C00)       // Orange while waiting for handshake
                         else -> Color.Gray
                     },
                     fontSize = 13.sp
@@ -107,7 +108,8 @@ fun UnifiedQuadcopterScreen(fc: QuadcopterFlightController) {
                         label = { Text("Baud Rate") },
                         modifier = Modifier.weight(1f),
                         singleLine = true,
-                        enabled = !isUsbConnected
+                        enabled = !isUsbConnected,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                     )
                     Button(
                         onClick = {
@@ -121,6 +123,7 @@ fun UnifiedQuadcopterScreen(fc: QuadcopterFlightController) {
                     }
                 }
 
+                // Read-only Handshake Indicator Checkbox (Checked when handshake succeeds, OFF otherwise)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -184,7 +187,7 @@ fun RateServerControlCard(server: RateTelemetryServer) {
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                "Angular Rate Web Server (Pitch / Roll / Yaw)",
+                "Telemetry Web Server (Rates & Output Torques)",
                 fontWeight = FontWeight.Bold,
                 fontSize = 16.sp
             )
@@ -216,7 +219,7 @@ fun RateServerControlCard(server: RateTelemetryServer) {
                 singleLine = true
             )
 
-            // Editable 4-Digit Port and Sampling Time Text Boxes
+            // Editable 4-Digit Port and Angular Rate Sampling Time Text Boxes
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -243,7 +246,7 @@ fun RateServerControlCard(server: RateTelemetryServer) {
                             server.updateSampleTime(parsed)
                         }
                     },
-                    label = { Text("Sample (ms)") },
+                    label = { Text("Rate Sample (ms)") },
                     modifier = Modifier.weight(1f),
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
@@ -421,7 +424,11 @@ fun AxisControlSection(title: String, axis: CascadeAxisController, telemetry: Ax
             }
 
             // 7. ENABLE CHECKBOXES & APPLY BUTTON
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = enableInner, onCheckedChange = { enableInner = it })
                     Text("Inner PID", fontSize = 13.sp)
