@@ -18,15 +18,21 @@ import java.net.Socket
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
-data class AngularRateSample(
+data class TelemetryStreamSnapshot(
     val pitchRate: Double,
     val rollRate: Double,
-    val yawRate: Double
+    val yawRate: Double,
+    val pitchTorque: Double,
+    val rollTorque: Double,
+    val yawTorque: Double,
+    val pitchSampleTimeMs: Long,
+    val rollSampleTimeMs: Long,
+    val yawSampleTimeMs: Long
 )
 
 class RateTelemetryServer(
     @Suppress("UNUSED_PARAMETER") context: Context,
-    private val rateProvider: () -> AngularRateSample
+    private val telemetryProvider: () -> TelemetryStreamSnapshot
 ) {
     companion object {
         const val DEFAULT_PORT = 8080
@@ -76,7 +82,7 @@ class RateTelemetryServer(
     fun updateSampleTime(newSampleTimeMs: Long) {
         sampleTimeMs = newSampleTimeMs.coerceIn(10L, 5000L)
         if (_isServerRunning.value) {
-            _serverStatus.value = "Server ON (Port $activePort | dt = ${sampleTimeMs} ms)"
+            _serverStatus.value = "Server ON (Port $activePort | Rate dt = ${sampleTimeMs} ms)"
         }
     }
 
@@ -99,7 +105,6 @@ class RateTelemetryServer(
             try {
                 val socket = ServerSocket()
                 socket.reuseAddress = true
-                // Bind to all active phone network interfaces (Wi-Fi / Hotspot) on chosen port
                 socket.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), safePort))
 
                 val currentIp = detectLocalIpAddress()
@@ -108,7 +113,7 @@ class RateTelemetryServer(
                 serverSocket = socket
                 _isServerRunning.value = true
                 _serverUrl.value = formatServerUrl(currentIp, safePort)
-                _serverStatus.value = "Server ON (Port $safePort | dt = ${sampleTimeMs} ms)"
+                _serverStatus.value = "Server ON (Port $safePort | Rate dt = ${sampleTimeMs} ms)"
 
                 startAcceptLoop(socket)
                 startBroadcastLoop()
@@ -202,12 +207,16 @@ class RateTelemetryServer(
                     sseClients.add(SseClient(client, writer))
                 }
 
-                "/api/rates" -> {
-                    val s = rateProvider()
+                "/api/rates", "/api/telemetry" -> {
+                    val s = telemetryProvider()
                     val json = String.format(
                         Locale.US,
-                        "{\"pitch\":%.3f,\"roll\":%.3f,\"yaw\":%.3f,\"dt\":%d}",
-                        s.pitchRate, s.rollRate, s.yawRate, sampleTimeMs
+                        "{\"pitchRate\":%.3f,\"rollRate\":%.3f,\"yawRate\":%.3f,\"rateDt\":%d," +
+                            "\"pitchTorque\":%.3f,\"rollTorque\":%.3f,\"yawTorque\":%.3f," +
+                            "\"pitchTs\":%d,\"rollTs\":%d,\"yawTs\":%d}",
+                        s.pitchRate, s.rollRate, s.yawRate, sampleTimeMs,
+                        s.pitchTorque, s.rollTorque, s.yawTorque,
+                        s.pitchSampleTimeMs, s.rollSampleTimeMs, s.yawSampleTimeMs
                     )
                     sendHttpResponse(writer, "application/json; charset=utf-8", json)
                     closeQuietly(client)
@@ -236,48 +245,114 @@ class RateTelemetryServer(
         writer.flush()
     }
 
+    /**
+     * Multi-rate SSE streamer:
+     *  - Angular speeds (Pitch, Roll, Yaw) stream at the server's configured sampleTimeMs (default 100 ms).
+     *  - Final applied output torques stream independently at each section's PID sampling time (Ts ms).
+     */
     private fun startBroadcastLoop() {
         streamJob?.cancel()
         streamJob = serverScope.launch {
-            val startTimeMs = System.currentTimeMillis()
+            val startNs = System.nanoTime()
+            var lastRateTickMs = 0L
+            var lastPitchTorqueTickMs = 0L
+            var lastRollTorqueTickMs = 0L
+            var lastYawTorqueTickMs = 0L
+
             while (isActive && _isServerRunning.value) {
-                val loopStart = System.currentTimeMillis()
-                val elapsedSec = (loopStart - startTimeMs) / 1000.0
-                val dt = sampleTimeMs
-
                 if (sseClients.isNotEmpty()) {
-                    val sample = rateProvider()
-                    val payload = String.format(
-                        Locale.US,
-                        "data: {\"t\":%.2f,\"pitch\":%.3f,\"roll\":%.3f,\"yaw\":%.3f,\"dt\":%d}\n\n",
-                        elapsedSec,
-                        sample.pitchRate,
-                        sample.rollRate,
-                        sample.yawRate,
-                        dt
-                    )
+                    val nowMs = System.currentTimeMillis()
+                    val snapshot = telemetryProvider()
 
-                    val deadClients = mutableListOf<SseClient>()
-                    for (client in sseClients) {
-                        try {
-                            synchronized(client.writer) {
-                                client.writer.write(payload)
-                                client.writer.flush()
-                            }
-                        } catch (e: IOException) {
-                            deadClients.add(client)
+                    val rateDt = sampleTimeMs.coerceAtLeast(10L)
+                    val pitchTs = snapshot.pitchSampleTimeMs.coerceAtLeast(1L)
+                    val rollTs = snapshot.rollSampleTimeMs.coerceAtLeast(1L)
+                    val yawTs = snapshot.yawSampleTimeMs.coerceAtLeast(1L)
+
+                    val sendRates = (nowMs - lastRateTickMs) >= rateDt
+                    val sendPitchTorque = (nowMs - lastPitchTorqueTickMs) >= pitchTs
+                    val sendRollTorque = (nowMs - lastRollTorqueTickMs) >= rollTs
+                    val sendYawTorque = (nowMs - lastYawTorqueTickMs) >= yawTs
+
+                    if (sendRates || sendPitchTorque || sendRollTorque || sendYawTorque) {
+                        val elapsedSec = (System.nanoTime() - startNs) / 1_000_000_000.0
+                        val sb = StringBuilder(192)
+                        sb.append("data: {\"t\":")
+                        sb.append(String.format(Locale.US, "%.3f", elapsedSec))
+
+                        if (sendRates) {
+                            lastRateTickMs = nowMs
+                            sb.append(
+                                String.format(
+                                    Locale.US,
+                                    ",\"r\":{\"p\":%.3f,\"r\":%.3f,\"y\":%.3f,\"dt\":%d}",
+                                    snapshot.pitchRate,
+                                    snapshot.rollRate,
+                                    snapshot.yawRate,
+                                    rateDt
+                                )
+                            )
                         }
-                    }
 
-                    for (dead in deadClients) {
-                        sseClients.remove(dead)
-                        closeQuietly(dead.socket)
+                        if (sendPitchTorque) {
+                            lastPitchTorqueTickMs = nowMs
+                            sb.append(
+                                String.format(
+                                    Locale.US,
+                                    ",\"tp\":{\"v\":%.3f,\"ts\":%d}",
+                                    snapshot.pitchTorque,
+                                    pitchTs
+                                )
+                            )
+                        }
+
+                        if (sendRollTorque) {
+                            lastRollTorqueTickMs = nowMs
+                            sb.append(
+                                String.format(
+                                    Locale.US,
+                                    ",\"tr\":{\"v\":%.3f,\"ts\":%d}",
+                                    snapshot.rollTorque,
+                                    rollTs
+                                )
+                            )
+                        }
+
+                        if (sendYawTorque) {
+                            lastYawTorqueTickMs = nowMs
+                            sb.append(
+                                String.format(
+                                    Locale.US,
+                                    ",\"ty\":{\"v\":%.3f,\"ts\":%d}",
+                                    snapshot.yawTorque,
+                                    yawTs
+                                )
+                            )
+                        }
+
+                        sb.append("}\n\n")
+                        val payload = sb.toString()
+
+                        val deadClients = mutableListOf<SseClient>()
+                        for (client in sseClients) {
+                            try {
+                                synchronized(client.writer) {
+                                    client.writer.write(payload)
+                                    client.writer.flush()
+                                }
+                            } catch (e: IOException) {
+                                deadClients.add(client)
+                            }
+                        }
+
+                        for (dead in deadClients) {
+                            sseClients.remove(dead)
+                            closeQuietly(dead.socket)
+                        }
                     }
                 }
 
-                val elapsed = System.currentTimeMillis() - loopStart
-                val sleepMs = (dt - elapsed).coerceAtLeast(1L)
-                delay(sleepMs)
+                delay(1L) // 1 ms tick resolution to honor per-axis PID sampling times
             }
         }
     }
@@ -310,18 +385,24 @@ class RateTelemetryServer(
     }
 
     // =========================================================================
-    // EMBEDDED OFFLINE HTML + JAVASCRIPT REAL-TIME 3-AXIS PLOTTER
+    // EMBEDDED OFFLINE HTML + JAVASCRIPT REAL-TIME 6-PLOT DASHBOARD
+    // (3 Angular Speeds + 3 Final Applied Output Torques)
     // =========================================================================
 
     private fun buildDashboardHtml(): String {
-        val initialDt = sampleTimeMs
+        val snap = telemetryProvider()
+        val initialRateDt = sampleTimeMs
+        val initialPitchTs = snap.pitchSampleTimeMs
+        val initialRollTs = snap.rollSampleTimeMs
+        val initialYawTs = snap.yawSampleTimeMs
+
         return """
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Quadcopter Angular Rate Live Plots</title>
+<title>Quadcopter Rates & Output Torques</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -344,6 +425,18 @@ class RateTelemetryServer(
   }
   h1 { font-size: 18px; color: #38bdf8; }
   .meta { font-size: 13px; color: #94a3b8; margin-top: 4px; }
+  .section-heading {
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    color: #cbd5e1;
+    margin: 18px 0 10px 2px;
+    padding-left: 10px;
+    border-left: 4px solid #38bdf8;
+  }
+  .section-heading.torque {
+    border-left-color: #f472b6;
+  }
   .controls { display: flex; gap: 8px; align-items: center; }
   button {
     background: #2563eb;
@@ -369,7 +462,7 @@ class RateTelemetryServer(
   .grid {
     display: grid;
     grid-template-columns: 1fr;
-    gap: 16px;
+    gap: 14px;
   }
   .card {
     background: #1e293b;
@@ -379,15 +472,26 @@ class RateTelemetryServer(
   }
   .card-head {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: baseline;
+    gap: 8px;
     margin-bottom: 10px;
   }
   .card-title { font-size: 15px; font-weight: 700; }
+  .ts-badge {
+    font-size: 12px;
+    color: #94a3b8;
+    background: #0f172a;
+    border: 1px solid #334155;
+    padding: 2px 8px;
+    border-radius: 999px;
+    margin-left: 8px;
+  }
   .live-val { font-size: 20px; font-weight: 700; }
   canvas {
     width: 100%;
-    height: 220px;
+    height: 200px;
     display: block;
     background: #0b1120;
     border-radius: 6px;
@@ -398,11 +502,11 @@ class RateTelemetryServer(
 <body>
 <header>
   <div>
-    <h1>Quadcopter Angular Speed Telemetry (Pitch, Roll, Yaw)</h1>
+    <h1>Quadcopter Telemetry: Angular Speeds & Final Applied Output Torques</h1>
     <div class="meta">
       <span id="dot" class="status-dot"></span>
       <span id="statusText">Connecting to stream...</span> |
-      Step: <strong id="stepLabel">$initialDt ms</strong>
+      Rate Step: <strong id="rateStepLabel">$initialRateDt ms</strong>
     </div>
   </div>
   <div class="controls">
@@ -411,47 +515,104 @@ class RateTelemetryServer(
   </div>
 </header>
 
+<div class="section-heading">ANGULAR SPEEDS (deg/s vs Time)</div>
 <div class="grid">
   <div class="card">
     <div class="card-head">
-      <span class="card-title" style="color:#38bdf8;">PITCH ANGULAR SPEED (deg/s vs Time)</span>
-      <span id="pitchVal" class="live-val" style="color:#38bdf8;">0.00 deg/s</span>
+      <div>
+        <span class="card-title" style="color:#38bdf8;">PITCH ANGULAR SPEED</span>
+        <span id="pitchRateTs" class="ts-badge">dt: $initialRateDt ms</span>
+      </div>
+      <span id="pitchRateVal" class="live-val" style="color:#38bdf8;">0.00 deg/s</span>
     </div>
-    <canvas id="pitchCanvas"></canvas>
+    <canvas id="pitchRateCanvas"></canvas>
   </div>
 
   <div class="card">
     <div class="card-head">
-      <span class="card-title" style="color:#4ade80;">ROLL ANGULAR SPEED (deg/s vs Time)</span>
-      <span id="rollVal" class="live-val" style="color:#4ade80;">0.00 deg/s</span>
+      <div>
+        <span class="card-title" style="color:#4ade80;">ROLL ANGULAR SPEED</span>
+        <span id="rollRateTs" class="ts-badge">dt: $initialRateDt ms</span>
+      </div>
+      <span id="rollRateVal" class="live-val" style="color:#4ade80;">0.00 deg/s</span>
     </div>
-    <canvas id="rollCanvas"></canvas>
+    <canvas id="rollRateCanvas"></canvas>
   </div>
 
   <div class="card">
     <div class="card-head">
-      <span class="card-title" style="color:#fbbf24;">YAW ANGULAR SPEED (deg/s vs Time)</span>
-      <span id="yawVal" class="live-val" style="color:#fbbf24;">0.00 deg/s</span>
+      <div>
+        <span class="card-title" style="color:#fbbf24;">YAW ANGULAR SPEED</span>
+        <span id="yawRateTs" class="ts-badge">dt: $initialRateDt ms</span>
+      </div>
+      <span id="yawRateVal" class="live-val" style="color:#fbbf24;">0.00 deg/s</span>
     </div>
-    <canvas id="yawCanvas"></canvas>
+    <canvas id="yawRateCanvas"></canvas>
+  </div>
+</div>
+
+<div class="section-heading torque">FINAL APPLIED OUTPUT TORQUES (PID Sampling Time vs Time)</div>
+<div class="grid">
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <span class="card-title" style="color:#f472b6;">PITCH FINAL APPLIED OUTPUT TORQUE</span>
+        <span id="pitchTorqueTs" class="ts-badge">PID Ts: $initialPitchTs ms</span>
+      </div>
+      <span id="pitchTorqueVal" class="live-val" style="color:#f472b6;">0.00</span>
+    </div>
+    <canvas id="pitchTorqueCanvas"></canvas>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <span class="card-title" style="color:#c084fc;">ROLL FINAL APPLIED OUTPUT TORQUE</span>
+        <span id="rollTorqueTs" class="ts-badge">PID Ts: $initialRollTs ms</span>
+      </div>
+      <span id="rollTorqueVal" class="live-val" style="color:#c084fc;">0.00</span>
+    </div>
+    <canvas id="rollTorqueCanvas"></canvas>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <span class="card-title" style="color:#fb923c;">YAW FINAL APPLIED OUTPUT TORQUE</span>
+        <span id="yawTorqueTs" class="ts-badge">PID Ts: $initialYawTs ms</span>
+      </div>
+      <span id="yawTorqueVal" class="live-val" style="color:#fb923c;">0.00</span>
+    </div>
+    <canvas id="yawTorqueCanvas"></canvas>
   </div>
 </div>
 
 <script>
-  var MAX_POINTS = 150;
+  var RATE_WINDOW_SEC = 15.0;
+  var TORQUE_WINDOW_SEC = 10.0;
+  var MAX_RATE_POINTS = 600;
+  var MAX_TORQUE_POINTS = 1200;
+
   var paused = false;
-  var times = [];
-  var pitchData = [];
-  var rollData = [];
-  var yawData = [];
+  var needsRender = false;
 
-  var latestSample = { t: 0, pitch: 0, roll: 0, yaw: 0, dt: $initialDt };
-  var stepMs = $initialDt;
-  var plotTimer = null;
+  // Angular Speed buffers
+  var rateTimes = [];
+  var pitchRateData = [];
+  var rollRateData = [];
+  var yawRateData = [];
 
-  var pitchCanvas = document.getElementById('pitchCanvas');
-  var rollCanvas = document.getElementById('rollCanvas');
-  var yawCanvas = document.getElementById('yawCanvas');
+  // Final Applied Output Torque buffers (independent per-axis PID sampling times)
+  var pitchTorqueTimes = [], pitchTorqueData = [];
+  var rollTorqueTimes = [], rollTorqueData = [];
+  var yawTorqueTimes = [], yawTorqueData = [];
+
+  var pitchRateCanvas = document.getElementById('pitchRateCanvas');
+  var rollRateCanvas = document.getElementById('rollRateCanvas');
+  var yawRateCanvas = document.getElementById('yawRateCanvas');
+  var pitchTorqueCanvas = document.getElementById('pitchTorqueCanvas');
+  var rollTorqueCanvas = document.getElementById('rollTorqueCanvas');
+  var yawTorqueCanvas = document.getElementById('yawTorqueCanvas');
 
   function togglePause() {
     paused = !paused;
@@ -459,18 +620,28 @@ class RateTelemetryServer(
   }
 
   function clearPlots() {
-    times = [];
-    pitchData = [];
-    rollData = [];
-    yawData = [];
-    renderAll();
+    rateTimes = []; pitchRateData = []; rollRateData = []; yawRateData = [];
+    pitchTorqueTimes = []; pitchTorqueData = [];
+    rollTorqueTimes = []; rollTorqueData = [];
+    yawTorqueTimes = []; yawTorqueData = [];
+    scheduleRender();
   }
 
-  function drawPlot(canvas, data, color) {
+  function pushTimeSeries(timeArr, valArr, t, v, windowSec, maxPoints) {
+    timeArr.push(t);
+    valArr.push(v);
+    var minT = t - windowSec;
+    while (timeArr.length > maxPoints || (timeArr.length > 2 && timeArr[0] < minT)) {
+      timeArr.shift();
+      valArr.shift();
+    }
+  }
+
+  function drawPlot(canvas, timeArr, valArr, color, minHalfScale, windowSec) {
     var dpr = window.devicePixelRatio || 1;
     var rect = canvas.getBoundingClientRect();
     var w = Math.max(300, Math.floor(rect.width));
-    var h = Math.max(180, Math.floor(rect.height));
+    var h = Math.max(170, Math.floor(rect.height));
     if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
       canvas.width = w * dpr;
       canvas.height = h * dpr;
@@ -481,16 +652,17 @@ class RateTelemetryServer(
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
 
-    var padL = 56, padR = 14, padT = 14, padB = 28;
+    var padL = 60, padR = 14, padT = 14, padB = 26;
     var plotW = w - padL - padR;
     var plotH = h - padT - padB;
 
-    var maxAbs = 30.0;
-    for (var i = 0; i < data.length; i++) {
-      var a = Math.abs(data[i]);
+    var maxAbs = minHalfScale;
+    for (var i = 0; i < valArr.length; i++) {
+      var a = Math.abs(valArr[i]);
       if (a > maxAbs) maxAbs = a;
     }
-    maxAbs = Math.ceil(maxAbs / 10.0) * 10.0;
+    var stepRound = maxAbs > 100 ? 50.0 : (maxAbs > 20 ? 10.0 : 2.0);
+    maxAbs = Math.ceil(maxAbs / stepRound) * stepRound;
     var minY = -maxAbs;
     var maxY = maxAbs;
 
@@ -512,31 +684,41 @@ class RateTelemetryServer(
       ctx.lineTo(w - padR, yPos);
       ctx.stroke();
 
-      ctx.fillText(yVal.toFixed(0), padL - 8, yPos);
+      ctx.fillText(maxAbs < 10 ? yVal.toFixed(1) : yVal.toFixed(0), padL - 8, yPos);
     }
+
+    // Time window bounds for accurate timestamp plotting
+    var tStart = 0.0;
+    var tEnd = windowSec;
+    if (timeArr.length > 0) {
+      var lastT = timeArr[timeArr.length - 1];
+      if (lastT > windowSec) {
+        tEnd = lastT;
+        tStart = lastT - windowSec;
+      } else {
+        tStart = timeArr[0];
+        tEnd = tStart + windowSec;
+      }
+    }
+    var tSpan = Math.max(0.1, tEnd - tStart);
 
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    if (times.length > 1) {
-      var tFirst = times[0];
-      var tLast = times[times.length - 1];
-      for (var k = 0; k <= 4; k++) {
-        var xf = k / 4;
-        var xPos = padL + xf * plotW;
-        var tLabel = (tFirst + xf * (tLast - tFirst)).toFixed(1) + 's';
-        ctx.fillText(tLabel, xPos, padT + plotH + 8);
-      }
-    } else {
-      ctx.fillText('Time (s)', padL + plotW / 2, padT + plotH + 8);
+    for (var k = 0; k <= 4; k++) {
+      var xf = k / 4;
+      var xPos = padL + xf * plotW;
+      var tLabel = (tStart + xf * tSpan).toFixed(1) + 's';
+      ctx.fillText(tLabel, xPos, padT + plotH + 7);
     }
 
-    if (data.length > 1) {
+    if (valArr.length > 1) {
       ctx.beginPath();
       ctx.strokeStyle = color;
       ctx.lineWidth = 2;
-      for (var j = 0; j < data.length; j++) {
-        var x = padL + (j / (MAX_POINTS - 1)) * plotW;
-        var normY = (data[j] - minY) / (maxY - minY);
+      for (var j = 0; j < valArr.length; j++) {
+        var normX = (timeArr[j] - tStart) / tSpan;
+        var x = padL + Math.max(0, Math.min(1, normX)) * plotW;
+        var normY = (valArr[j] - minY) / (maxY - minY);
         var y = padT + (1 - normY) * plotH;
         if (j === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
@@ -548,70 +730,83 @@ class RateTelemetryServer(
   }
 
   function renderAll() {
-    drawPlot(pitchCanvas, pitchData, '#38bdf8');
-    drawPlot(rollCanvas, rollData, '#4ade80');
-    drawPlot(yawCanvas, yawData, '#fbbf24');
+    needsRender = false;
+    drawPlot(pitchRateCanvas, rateTimes, pitchRateData, '#38bdf8', 30.0, RATE_WINDOW_SEC);
+    drawPlot(rollRateCanvas, rateTimes, rollRateData, '#4ade80', 30.0, RATE_WINDOW_SEC);
+    drawPlot(yawRateCanvas, rateTimes, yawRateData, '#fbbf24', 30.0, RATE_WINDOW_SEC);
+
+    drawPlot(pitchTorqueCanvas, pitchTorqueTimes, pitchTorqueData, '#f472b6', 10.0, TORQUE_WINDOW_SEC);
+    drawPlot(rollTorqueCanvas, rollTorqueTimes, rollTorqueData, '#c084fc', 10.0, TORQUE_WINDOW_SEC);
+    drawPlot(yawTorqueCanvas, yawTorqueTimes, yawTorqueData, '#fb923c', 10.0, TORQUE_WINDOW_SEC);
   }
 
-  function pushPoint(sample) {
-    if (paused) return;
-    times.push(sample.t);
-    pitchData.push(sample.pitch);
-    rollData.push(sample.roll);
-    yawData.push(sample.yaw);
-
-    if (times.length > MAX_POINTS) {
-      times.shift();
-      pitchData.shift();
-      rollData.shift();
-      yawData.shift();
+  function scheduleRender() {
+    if (!needsRender) {
+      needsRender = true;
+      requestAnimationFrame(renderAll);
     }
-
-    document.getElementById('pitchVal').textContent = sample.pitch.toFixed(2) + ' deg/s';
-    document.getElementById('rollVal').textContent = sample.roll.toFixed(2) + ' deg/s';
-    document.getElementById('yawVal').textContent = sample.yaw.toFixed(2) + ' deg/s';
-    renderAll();
   }
 
-  function resetPlotTimer(intervalMs) {
-    if (plotTimer) clearInterval(plotTimer);
-    stepMs = Math.max(20, intervalMs || 100);
-    document.getElementById('stepLabel').textContent = stepMs + ' ms';
-    plotTimer = setInterval(function() {
-      if (sseConnected) {
-        pushPoint(latestSample);
-      }
-    }, stepMs);
-  }
-
-  var sseConnected = false;
   function connectStream() {
     var evtSource = new EventSource('/stream');
     evtSource.onopen = function() {
-      sseConnected = true;
       document.getElementById('dot').classList.add('connected');
       document.getElementById('statusText').textContent = 'Streaming Live';
     };
     evtSource.onmessage = function(e) {
+      if (paused) return;
       try {
         var obj = JSON.parse(e.data);
-        latestSample = obj;
-        if (obj.dt && obj.dt !== stepMs) {
-          resetPlotTimer(obj.dt);
+        var t = obj.t;
+
+        if (obj.r) {
+          pushTimeSeries(rateTimes, pitchRateData, t, obj.r.p, RATE_WINDOW_SEC, MAX_RATE_POINTS);
+          // Sync Roll and Yaw rate arrays to shared rateTimes length
+          rollRateData.push(obj.r.r);
+          yawRateData.push(obj.r.y);
+          while (rollRateData.length > rateTimes.length) rollRateData.shift();
+          while (yawRateData.length > rateTimes.length) yawRateData.shift();
+
+          document.getElementById('pitchRateVal').textContent = obj.r.p.toFixed(2) + ' deg/s';
+          document.getElementById('rollRateVal').textContent = obj.r.r.toFixed(2) + ' deg/s';
+          document.getElementById('yawRateVal').textContent = obj.r.y.toFixed(2) + ' deg/s';
+          var dtText = 'dt: ' + obj.r.dt + ' ms';
+          document.getElementById('rateStepLabel').textContent = obj.r.dt + ' ms';
+          document.getElementById('pitchRateTs').textContent = dtText;
+          document.getElementById('rollRateTs').textContent = dtText;
+          document.getElementById('yawRateTs').textContent = dtText;
         }
+
+        if (obj.tp) {
+          pushTimeSeries(pitchTorqueTimes, pitchTorqueData, t, obj.tp.v, TORQUE_WINDOW_SEC, MAX_TORQUE_POINTS);
+          document.getElementById('pitchTorqueVal').textContent = obj.tp.v.toFixed(2);
+          document.getElementById('pitchTorqueTs').textContent = 'PID Ts: ' + obj.tp.ts + ' ms';
+        }
+
+        if (obj.tr) {
+          pushTimeSeries(rollTorqueTimes, rollTorqueData, t, obj.tr.v, TORQUE_WINDOW_SEC, MAX_TORQUE_POINTS);
+          document.getElementById('rollTorqueVal').textContent = obj.tr.v.toFixed(2);
+          document.getElementById('rollTorqueTs').textContent = 'PID Ts: ' + obj.tr.ts + ' ms';
+        }
+
+        if (obj.ty) {
+          pushTimeSeries(yawTorqueTimes, yawTorqueData, t, obj.ty.v, TORQUE_WINDOW_SEC, MAX_TORQUE_POINTS);
+          document.getElementById('yawTorqueVal').textContent = obj.ty.v.toFixed(2);
+          document.getElementById('yawTorqueTs').textContent = 'PID Ts: ' + obj.ty.ts + ' ms';
+        }
+
+        scheduleRender();
       } catch (err) {}
     };
     evtSource.onerror = function() {
-      sseConnected = false;
       document.getElementById('dot').classList.remove('connected');
       document.getElementById('statusText').textContent = 'Reconnecting...';
     };
   }
 
-  window.addEventListener('resize', renderAll);
-  resetPlotTimer(stepMs);
+  window.addEventListener('resize', scheduleRender);
   connectStream();
-  renderAll();
+  scheduleRender();
 </script>
 </body>
 </html>
